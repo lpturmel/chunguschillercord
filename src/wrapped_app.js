@@ -940,6 +940,40 @@
     document.getElementById("b3").style.background = c;
   }
 
+  // Shrink a slide's content until it fits the screen (small phones, long names, revealed
+  // answers). Zoom keeps layout and taps right; the width is set back to the full screen so nothing spills sideways.
+  function fit(slide) {
+    const box = slide.firstElementChild;
+    if (!box) return;
+    box.style.zoom = "";
+    box.style.width = "";
+    const cs = getComputedStyle(slide);
+    const room = slide.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+    const across = slide.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    let zoom = 1;
+    for (let tries = 0; tries < 4; tries++) {
+      const height = box.getBoundingClientRect().height;
+      if (height <= room + 1) break;
+      zoom = Math.max(0.62, zoom * (room / height) * 0.99);
+      box.style.zoom = zoom;
+      // A pixel width (not a percentage) scales with zoom the same way in every browser.
+      box.style.width = `${across / zoom}px`;
+      if (zoom === 0.62) break; // Past this, the slide scrolls instead.
+    }
+  }
+  function fitWhenChanged(slide) {
+    fit(slide);
+    // Fonts and images can change the height after the first layout.
+    requestAnimationFrame(() => fit(slide));
+    setTimeout(() => fit(slide), 400);
+    slide.querySelectorAll("img").forEach((img) => img.addEventListener("load", () => fit(slide), { once: true }));
+    // Quiz answers and reveals add content later.
+    new MutationObserver(() => fit(slide)).observe(slide.firstElementChild, {
+      childList: true, subtree: true, attributes: true, attributeFilter: ["hidden"],
+    });
+  }
+  addEventListener("resize", () => current && fit(current));
+
   function go(i) {
     index = Math.max(0, Math.min(slides.length - 1, i));
     const s = slides[index];
@@ -950,8 +984,9 @@
     frame.querySelectorAll(".rain, .hint").forEach((n) => n.remove());
     current = document.createElement("section");
     current.className = `slide ${s.cls || ""}`;
-    current.innerHTML = s.html;
+    current.innerHTML = `<div class="fit">${s.html}</div>`;
     frame.appendChild(current);
+    fitWhenChanged(current);
     if (s.hint) {
       const h = document.createElement("div");
       h.className = "hint";
