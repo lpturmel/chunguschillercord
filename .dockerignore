@@ -12,4 +12,5 @@
 !config/
 !config/*.example.*
 !config/league-valorant-rank.ron
-!config/wow-keystones.json
+
+!config/wow-team-runs.json

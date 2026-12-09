@@ -3,18 +3,34 @@ primary_region = "yyz"
 
 [build]
 
+[deploy]
+  strategy = "immediate"
+
 [env]
   PORT = "8080"
   CHUNGUSCHILLERCORD_DATABASE_PATH = "/data/chunguschillercord.db"
   DISCORD_REGISTER_COMMANDS_ON_STARTUP = "false"
-  VALORANT_RANK_POST_ON_STARTUP = "0"
+  DISCORD_GUILD_ID = "801250468016816138"
+  VALORANT_RANK_POST_ON_STARTUP = 0
+  # Verified existing one-machine deployment. Enable only after reviewing channels/schedule.
+  KRILLION_ENABLED = "true"
+  KRILLION_AI_FALLBACK_ENABLED = "true"
+  KRILLION_AI_MAX_CALLS_PER_DAY = "20"
+  # Required before enabling: replace with a channel different from DISCORD_CHANNEL_ID.
+  KRILLION_LIVE_DELIVERY = "true"
+  KRILLION_PROXY_ORIGIN = "https://chunguschillercord.fly.dev"
+  KRILLION_ALLOWED_MACHINE_ID = "87e227f02ee944"
+  KRILLION_TIMEZONE = "America/Toronto"
+  KRILLION_WEEKLY_MONDAY_TIME = "09:00"
+  KRILLION_DAILY_DELAY_MINUTES = "5"
+  KRILLION_CHANNEL_ID = "1557453314231369909"
 
 [http_service]
   internal_port = 8080
   force_https = true
   auto_stop_machines = "off"
   auto_start_machines = false
-  min_machines_running = 0
+  min_machines_running = 1
   processes = ["app"]
 
   [[http_service.checks]]
@@ -22,7 +38,7 @@ primary_region = "yyz"
     interval = "30s"
     method = "GET"
     timeout = "5s"
-    path = "/health"
+    path = "/ready"
 
 [[mounts]]
   source = "chunguschillercord_data"

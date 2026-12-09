@@ -1,0 +1,40 @@
+{
+  "target": {
+    "region": "us",
+    "name": "PlayerA",
+    "realm": "Zul'jin"
+  },
+  "roster": [
+    {
+      "region": "us",
+      "name": "PlayerA",
+      "realm": "Zul'jin"
+    },
+    {
+      "region": "us",
+      "name": "PlayerB",
+      "realm": "Zul'jin"
+    },
+    {
+      "region": "us",
+      "name": "PlayerC",
+      "realm": "Zul'jin"
+    },
+    {
+      "region": "us",
+      "name": "PlayerD",
+      "realm": "Zul'jin"
+    },
+    {
+      "region": "us",
+      "name": "PlayerE",
+      "realm": "Zul'jin"
+    },
+    {
+      "region": "us",
+      "name": "PlayerF",
+      "realm": "Sargeras"
+    }
+  ],
+  "interval_seconds": 600
+}

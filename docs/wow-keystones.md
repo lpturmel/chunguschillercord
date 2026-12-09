@@ -25,8 +25,23 @@ Every keystone entry requires exact character AND actual realm. No party or guil
 roster automatically grants consent. ASCII case is ignored; realm spaces,
 apostrophes and hyphens normalize. Unicode letters remain exact: no accent folding,
 connected-realm inference or fuzzy match. An empty allowlist denies everything.
-The installer generates the installed Allowlist.lua, backs up this addon and never
-edits another addon or SavedVariables. Load the new addon/config when safe in WoW.
+The **only maintained allowlist** is ignored `config/wow-keystones.json`.
+The installer generates `Allowlist.lua` and its identity revision; the companion
+publishes a derived consent manifest to the existing Turso database. `/keys` reads
+that manifest, so the backend has no separately maintained character list.
+The installer backs up this addon and the source; it never edits other addons or
+SavedVariables. Load the new addon/config when safe in WoW.
+
+To adopt existing user edits in installed Lua exactly, once:
+
+```sh
+python3 scripts/install-wow-addon.py --adopt-installed-allowlist
+```
+
+This reads only a restricted literal Lua grammar, never executes Lua, and preserves
+name/realm spelling and order. Independent later Lua edits cause the installer and
+companion to refuse uploads rather than silently erase or diverge from them. Adopt
+those edits explicitly, then maintain JSON. The public example remains empty.
 
 The addon filters before persistence. The companion safely parses the limited Lua
 data grammar without executing Lua, validates fields/timestamps and rechecks
@@ -40,6 +55,7 @@ CHUNGUSCHILLERCORD_DATABASE_PATH selects the established persistent bot cache.
 ## Local application
 
 ```sh
+./target/debug/chunguschillercord --keystones status
 ./target/debug/chunguschillercord --keystones preview
 ./target/debug/chunguschillercord --keystones import
 ./target/debug/chunguschillercord --keystones show
@@ -47,14 +63,17 @@ CHUNGUSCHILLERCORD_DATABASE_PATH selects the established persistent bot cache.
 ./target/debug/chunguschillercord --keystones watch
 ```
 
-`preview` is offline; `import` writes once through the existing Turso client;
+`status` and `preview` are offline; `import` writes once through the existing Turso client;
 `show` reads latest allowed rows; `report` previews the exact `/keys` message
 without starting Discord; `watch` imports flushed files every 10 seconds. Stop
-watch with Ctrl-C or launch `scripts/Keystone Companion.command` in Terminal.
+watch with Ctrl-C or launch `scripts/Keystone Companion.command` in Terminal. The
+launcher always runs an incremental build, so it cannot silently use an old binary.
 Use --retail PATH, --saved-variables PATH or --allowlist PATH for explicit paths.
 Only actual Retail account SavedVariables/CCCKeyRecorder.lua is accepted.
 
 Migration 4 creates wow_keystone_snapshots using the existing migration tracker.
+Migration 6 stores the derived consent manifest; migration 7 stores own-key
+availability separately. Neither rewrites snapshot history.
 Rows are retained as history, unchanged imports are idempotent and conflicting
 identity/time/source repeats roll back. Latest selection orders by observation,
 with OWN winning source ties. A newer no-key observation suppresses an older
@@ -67,11 +86,55 @@ heuristic, not proof of disappearance; stale pre-reset keys are marked unverifie
 python3 scripts/install-wow-addon.py
 ```
 
-Reinstall and safely reload WoW after consent changes. Companion passes and
-Discord commands reload the allowlist; removal hides retained historical rows
-without deleting data. Bot and companion must use the same private config.
-CHUNGUSCHILLERCORD_KEYSTONE_ALLOWLIST can point both to a managed shared file;
-changing a local config alone does not change an already deployed bot.
+Reinstall after source edits and safely reload/login when convenient to update the
+running addon. Each companion pass rereads JSON, publishes consent even if no file
+has been exported, and revalidates before uploading. If generated files diverge,
+snapshot uploads pause; revocations still propagate to the database manifest.
+Removal hides retained historical rows without deleting them. A running old addon
+can still record its old list locally until reloaded, but the updated importer and
+backend deny revoked identities immediately after consent sync. Additions require
+the running addon to load the new generated list before it can record those keys.
+
+```sh
+./target/debug/chunguschillercord --keystones sync-allowlist
+./target/debug/chunguschillercord --keystones show
+```
+
+`sync-allowlist` updates only derived consent, not key history. Status distinguishes
+source allowed count, flushed exported count, upload-eligible/blocked/unconfirmed
+records, generated disk revision and loaded export revision. `show` distinguishes
+allowed identities from characters having a latest snapshot: six allowed and one
+database character does not mean consent is limited to one. Legacy exports cannot
+prove which allowlist is loaded; a safe reload/flush adds that revision evidence.
+
+The existing deployed backend needs **one separately authorized rollout** of this
+code before `/keys` uses shared consent. After that, future JSON edits plus companion
+sync require no backend deployment or separately copied private roster. Do not
+maintain a separate server-side allowlist. Explicit --allowlist/environment paths
+select the canonical source for this installation; do not run competing companion
+writers using divergent sources.
+
+## Unknown readings and confirmed no-key
+
+Own-key sampling waits for world entry and settled bag events. A verified keystone
+item link supplies the level/map, including replacements when the own API is cached.
+Missing bag data or partial API/link values set availability to `unknown` without
+changing the last verified key or its observation time. Logout preserves that
+reading and records only the flush time; it does not resample unloading APIs.
+
+Settled bags containing no keystone must be checked again after two seconds before
+recording `0/0`; a stale positive API pair requires five seconds. Any bag change
+invalidates that pending confirmation. This allows genuine consumption/removal to
+clear a key while preventing an unavailable API from manufacturing absence.
+These rechecks use supported bag APIs; no gameplay action is automated.
+
+The importer requires matching explicit `ownState=absent` metadata at the same
+observation time for new own `0/0` exports. Legacy/unconfirmed own zeros are skipped
+and reported as unknown, rather than overwriting the last verified database key.
+Older positive exports remain compatible. Unknown quality is stored separately;
+`/keys` labels the last verified positive key unavailable, while a newer confirmed
+zero suppresses it. Weekly reset still expires keys. Historical rows are unchanged.
+Quality and key data reach the companion only after a normal WoW save, not live.
 
 ## Discord
 
@@ -80,8 +143,32 @@ time, ordered by level. It selects the latest record BEFORE filtering no-key/res
 states, excludes removed/unlisted/unseen characters and marks stale keys. It
 explains the 60s/10s sampling and safe flush requirements in every report.
 Text is escaped, mentions are disabled and large lists include an omitted count.
-A deferred reply permits up to 20 seconds for cloud work; pull/validation failures
-return a generic error instead of presenting old cache data. The existing
+Bulk key reads use three independent local replica connections created before
+background jobs start. One completion-relative pull runs every 30 seconds; retries
+back off after completed failures. Requests never call SDK connect, stats or pull.
+The native SDK shares a sync mutex for those operations, so waiting for a remote
+pull inside a request can exhaust the Discord deadline. Brief apply/checkpoint Busy
+errors retry the entire SELECT and row materialization up to four times; partial rows are discarded.
+A successful refresh (including no changes) updates cached health. After 90 seconds
+without a completed refresh, reports withhold snapshot data. Each report shows the
+last successful replica refresh separately from the addon's observation timestamps.
+A small authoritative consent SELECT runs after local materialization, immediately before rendering;
+consent is never cached for those 90 seconds, and consent failures withhold all data. Eligible identities come from the same consent table in the replica, rather than a separately maintained backend roster.
+Thus revocation remains effective even while the bulk-data replica is stale.
+
+A 20-second watchdog marks a stalled pull but leaves that one operation running;
+Turso 0.8.1 does not document safe pull cancellation. It never starts an overlapping
+replacement pull. SDK statistics/checkpointing belong to the refresh worker, not
+request handlers. Checkpoints are attempted above 8 MiB WAL only when readers are
+idle. Existing rank writer locking and push acknowledgement behavior are preserved.
+Current cached migration metadata avoids unnecessary startup pull/push; a new or
+outdated cache still needs cloud initialization. This does not make unflushed WoW
+SavedVariables live.
+
+A deferred reply permits up to 20 seconds for consent/read work; validation,
+refresh-age and deadline failures return a generic error instead of presenting
+unverified cache data. Logs distinguish bounded deadline failures from SQL/consent
+errors without response bodies or credentials. The existing
 60-second per-user/per-command cooldown applies.
 
 Use existing Discord application ID, public key, bot token and DISCORD_GUILD_ID
@@ -109,7 +196,8 @@ or printed. Live registration and actual invocation are separate from local test
 
 ## Verification
 
-Run cargo test --locked, lua scripts/test-wow-addon.lua and the installer --check.
+Run cargo test --locked, lua scripts/test-wow-addon.lua,
+python3 scripts/test_keystone_allowlist.py and the installer --check.
 Tests use synthetic temporary fixtures, covering malformed/executable data, sizes,
 unsafe paths, consent, wrong/ambiguous realms, exact Unicode, no-key/reset/stale,
 updates/repeats/rollback, latest source precedence, dynamic consent, corrupt rows,

@@ -3,6 +3,7 @@ use crate::{
     keystones::KeystoneService,
     league::LeagueService,
     valorant::ValorantService,
+    wrapped::WrappedService,
 };
 use axum::{
     Router,
@@ -46,6 +47,8 @@ enum Command {
     League,
     Valorant,
     Keys,
+    Krillion,
+    Wrapped,
 }
 
 impl Command {
@@ -54,6 +57,8 @@ impl Command {
             "league" => Some(Self::League),
             "valorant" => Some(Self::Valorant),
             "keys" => Some(Self::Keys),
+            "krillion-play" | "krillion" => Some(Self::Krillion),
+            "wrapped" => Some(Self::Wrapped),
             _ => None,
         }
     }
@@ -63,6 +68,8 @@ impl Command {
             Self::League => "league",
             Self::Valorant => "valorant",
             Self::Keys => "keys",
+            Self::Krillion => "krillion-play",
+            Self::Wrapped => "wrapped",
         }
     }
 
@@ -70,7 +77,9 @@ impl Command {
         match self {
             Self::League => "Show your League ranked recap",
             Self::Valorant => "Show the configured Valorant rank",
+            Self::Krillion => "Get your private daily Krillion link",
             Self::Keys => "List available allowlisted WoW keystone snapshots and their freshness",
+            Self::Wrapped => "Your private yearly recap: League, Krillion and your Discord crimes. Mildly disrespectful.",
         }
     }
 }
@@ -107,10 +116,27 @@ impl InteractionConfig {
     }
 }
 
+/// Where slash commands are registered; all registration needs, without the public key.
+struct CommandScope {
+    application_id: Id<ApplicationMarker>,
+    guild_id: Option<Id<GuildMarker>>,
+}
+
+impl InteractionConfig {
+    fn scope(&self) -> CommandScope {
+        CommandScope {
+            application_id: self.application_id,
+            guild_id: self.guild_id,
+        }
+    }
+}
+
 struct InteractionState {
     league: Option<Arc<LeagueService>>,
     valorant: Option<Arc<ValorantService>>,
     keys: Option<Arc<KeystoneService>>,
+    krillion: Option<Arc<crate::krillion::KrillionService>>,
+    wrapped: Option<Arc<WrappedService>>,
     guild_id: Option<Id<GuildMarker>>,
     discord_client: Arc<DiscordClient>,
     application_id: Id<ApplicationMarker>,
@@ -122,8 +148,15 @@ pub(crate) async fn initialize_from_env(
     league: Option<Arc<LeagueService>>,
     valorant: Option<Arc<ValorantService>>,
     mut keys: Option<Arc<KeystoneService>>,
+    krillion: Option<Arc<crate::krillion::KrillionService>>,
+    wrapped: Option<Arc<WrappedService>>,
 ) -> Result<Router> {
-    if league.is_none() && valorant.is_none() && keys.is_none() {
+    if league.is_none()
+        && valorant.is_none()
+        && keys.is_none()
+        && krillion.is_none()
+        && wrapped.is_none()
+    {
         return Ok(Router::new());
     }
     let Some(config) = InteractionConfig::from_env()? else {
@@ -137,7 +170,12 @@ pub(crate) async fn initialize_from_env(
         warn!("/keys is disabled until DISCORD_GUILD_ID is configured");
         keys = None;
     }
-    if league.is_none() && valorant.is_none() && keys.is_none() {
+    if league.is_none()
+        && valorant.is_none()
+        && keys.is_none()
+        && krillion.is_none()
+        && wrapped.is_none()
+    {
         return Ok(Router::new());
     }
     let bot_token = require_env("DISCORD_BOT_TOKEN")?;
@@ -145,12 +183,13 @@ pub(crate) async fn initialize_from_env(
         league.as_ref().map(|_| Command::League),
         valorant.as_ref().map(|_| Command::Valorant),
         keys.as_ref().map(|_| Command::Keys),
+        wrapped.as_ref().map(|_| Command::Wrapped),
     ]
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
     if register_on_startup(env_value("DISCORD_REGISTER_COMMANDS_ON_STARTUP").as_deref())? {
-        register_commands(&bot_token, &config, &commands).await?;
+        register_commands(&bot_token, &config.scope(), &commands).await?;
     } else {
         info!(
             "Automatic Discord command registration is disabled; existing registrations are retained"
@@ -161,6 +200,8 @@ pub(crate) async fn initialize_from_env(
         league,
         valorant,
         keys,
+        krillion,
+        wrapped,
         guild_id: config.guild_id,
         discord_client: Arc::new(DiscordClient::new(bot_token)),
         application_id: config.application_id,
@@ -179,6 +220,8 @@ struct DiscordInteraction {
     kind: u8,
     #[serde(default)]
     token: Option<String>,
+    #[serde(default)]
+    channel_id: Option<String>,
     #[serde(default)]
     guild_id: Option<String>,
     #[serde(default)]
@@ -202,7 +245,17 @@ impl DiscordInteraction {
 
 #[derive(Debug, Deserialize)]
 struct DiscordInteractionData {
+    #[serde(default)]
     name: String,
+    #[serde(default)]
+    options: Vec<DiscordCommandOption>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DiscordCommandOption {
+    name: String,
+    #[serde(default)]
+    value: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -246,7 +299,7 @@ async fn handle_interaction(
         .and_then(|data| Command::from_name(&data.name));
     if interaction.kind != APPLICATION_COMMAND || command.is_none() {
         return discord_message(
-            "This endpoint handles `/league`, `/valorant` and `/keys`.",
+            "This endpoint handles `/league`, `/valorant`, `/keys`, `/krillion-play` and `/wrapped`.",
             true,
         );
     }
@@ -259,7 +312,118 @@ async fn handle_interaction(
         Command::League => handle_league(state, interaction, discord_user_id),
         Command::Valorant => handle_valorant(state, interaction, discord_user_id),
         Command::Keys => handle_keys(state, interaction, discord_user_id),
+        Command::Krillion => handle_krillion(state, interaction, discord_user_id),
+        Command::Wrapped => handle_wrapped(state, interaction, discord_user_id),
     }
+}
+
+/// `/wrapped` answers privately with a signed link to the caller's own Wrapped page.
+fn handle_wrapped(
+    state: Arc<InteractionState>,
+    interaction: DiscordInteraction,
+    user: Id<UserMarker>,
+) -> Response {
+    let Some(service) = state.wrapped.as_ref() else {
+        return discord_message("Wrapped is disabled (no database).", true);
+    };
+    if state.guild_id.is_some() && !keys_guild_allowed(&interaction, state.guild_id) {
+        return discord_message("Use /wrapped in the configured server.", true);
+    }
+    let Some(guild) = interaction.guild_id.as_deref() else {
+        return discord_message("Wrapped only works inside a server.", true);
+    };
+    let year = interaction
+        .data
+        .as_ref()
+        .and_then(|data| data.options.iter().find(|option| option.name == "year"))
+        .and_then(|option| option.value.as_ref()?.as_i64())
+        .and_then(|year| i32::try_from(year).ok())
+        .unwrap_or_else(|| service.current_year());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default();
+    let Some((url, expiry)) = service.link(guild, &user.get().to_string(), year, now) else {
+        return discord_message(
+            "Wrapped links need DISCORD_BOT_TOKEN and a public origin (WRAPPED_ORIGIN or KRILLION_PROXY_ORIGIN).",
+            true,
+        );
+    };
+    discord_response(
+        MESSAGE_RESPONSE,
+        Some(json!({
+            "content": format!(
+                "🎁 **Your {year} Wrapped is ready.** Only you can see this message, and the link opens *your* year: your League, Krillion and Discord stats, plus the server's awards.\nLink expires <t:{expiry}:R>. Don't share it unless you enjoy being roasted in public."
+            ),
+            "flags": EPHEMERAL_FLAG,
+            "allowed_mentions": {"parse": []},
+            "components": [{"type": 1, "components": [
+                {"type": 2, "style": 5, "label": "Open my Wrapped 🎁", "url": url}
+            ]}],
+        })),
+    )
+}
+
+fn handle_krillion(
+    state: Arc<InteractionState>,
+    interaction: DiscordInteraction,
+    user: Id<UserMarker>,
+) -> Response {
+    if !keys_guild_allowed(&interaction, state.guild_id) {
+        return discord_message("Use /krillion-play in the configured server.", true);
+    }
+    let Some(service) = state.krillion.as_ref() else {
+        return discord_message("The Krillion integration is disabled.", true);
+    };
+    let (Some(token), Some(guild), Some(channel)) = (
+        interaction.token,
+        interaction.guild_id,
+        interaction.channel_id,
+    ) else {
+        return discord_message(
+            "Discord did not include the server, channel, or response token.",
+            true,
+        );
+    };
+    let service = service.clone();
+    tokio::spawn(async move {
+        let reply = match tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            service.begin_play(&user.get().to_string(), &guild, &channel),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => reply,
+            _ => crate::krillion::PlayReply {
+                content: "Could not prepare your daily link. Please try again.".into(),
+                ticket: None,
+            },
+        };
+        let delivered = state
+            .discord_client
+            .interaction(state.application_id)
+            .update_response(&token)
+            .content(Some(&reply.content))
+            .allowed_mentions(Some(&AllowedMentions::default()))
+            .await
+            .is_ok();
+        if let Some(ticket) = reply.ticket {
+            if service
+                .finish_link_delivery(&ticket, delivered)
+                .await
+                .is_err()
+            {
+                error!("Could not confirm private Krillion link delivery");
+            }
+        }
+        if !delivered {
+            error!("Could not finish ephemeral /krillion-play response");
+        }
+    });
+    discord_response(
+        DEFERRED_MESSAGE_RESPONSE,
+        Some(json!({"flags": EPHEMERAL_FLAG})),
+    )
 }
 
 fn keys_guild_allowed(
@@ -296,11 +460,11 @@ fn handle_keys(
     let discord_client = Arc::clone(&state.discord_client);
     let application_id = state.application_id;
     tokio::spawn(async move {
-        let content = match tokio::time::timeout(REQUEST_TIMEOUT, service.prepare_report()).await {
-            Ok(Ok(content)) => content,
-            // No local-cache fallback after a failed pull: it could misreport available keys.
-            Ok(Err(_)) | Err(_) => {
-                error!("/keys could not load validated snapshots from Turso");
+        let started = Instant::now();
+        let content = match validated_keys_report(&service).await {
+            Ok(content) => content,
+            Err(err) => {
+                error!(failure = %keys_error_detail(&err), elapsed_ms = started.elapsed().as_millis(), deadline_seconds = REQUEST_TIMEOUT.as_secs(), "/keys validated SQL read failed");
                 "I couldn't load the keystone snapshots right now. Please try again shortly."
                     .to_string()
             }
@@ -316,6 +480,40 @@ fn handle_keys(
         }
     });
     discord_response(DEFERRED_MESSAGE_RESPONSE, None)
+}
+
+// Shared by the actual handler and the read-only report CLI, with one total deadline.
+pub(crate) async fn validated_keys_report(service: &KeystoneService) -> Result<String> {
+    keys_with_deadline(service.prepare_report(), REQUEST_TIMEOUT).await
+}
+async fn keys_with_deadline<F>(future: F, deadline: Duration) -> Result<String>
+where
+    F: std::future::Future<Output = Result<String>>,
+{
+    tokio::time::timeout(deadline, future)
+        .await
+        .map_err(|_| Error::Config("/keys report exceeded total deadline".into()))?
+}
+fn keys_error_detail(error: &Error) -> String {
+    match error {
+        // These modules generate fixed validation/status messages and never echo response bodies.
+        Error::Config(message)
+            if message.starts_with("Keystone SQL:")
+                || message.starts_with("Keystones:")
+                || message.starts_with("/keys report") =>
+        {
+            message.clone()
+        }
+        Error::Config(_) => "configuration validation failed (untrusted detail omitted)".into(),
+        Error::Io(error) => format!("allowlist read failed: {:?}", error.kind()),
+        Error::Http(error) => if error.is_timeout() {
+            "HTTP request timed out"
+        } else {
+            "HTTP transport failed"
+        }
+        .into(),
+        Error::Database(_) => "replica database operation failed".into(),
+    }
 }
 
 fn handle_league(
@@ -553,7 +751,7 @@ fn register_on_startup(value: Option<&str>) -> Result<bool> {
 
 async fn register_commands(
     bot_token: &str,
-    config: &InteractionConfig,
+    config: &CommandScope,
     commands: &[Command],
 ) -> Result<()> {
     let client = HttpClient::builder()
@@ -591,7 +789,7 @@ async fn register_commands(
 }
 
 fn command_registration(
-    config: &InteractionConfig,
+    config: &CommandScope,
     command: Command,
 ) -> (String, serde_json::Value) {
     let mut payload = json!({
@@ -599,6 +797,16 @@ fn command_registration(
         "description": command.description(),
         "type": 1,
     });
+    if command == Command::Wrapped {
+        payload["options"] = json!([{
+            "type": 4,
+            "name": "year",
+            "description": "Which year to unwrap (defaults to this year)",
+            "required": false,
+            "min_value": 2024,
+            "max_value": 2100,
+        }]);
+    }
     let url = match config.guild_id {
         Some(guild_id) => format!(
             "https://discord.com/api/v10/applications/{}/guilds/{}/commands",
@@ -615,6 +823,24 @@ fn command_registration(
         }
     };
     (url, payload)
+}
+
+/// `--wrapped register`: upsert only `/wrapped` (Discord's POST replaces a command of the
+/// same name and leaves every other command alone). Needs no public key.
+pub(crate) async fn register_wrapped_command() -> Result<()> {
+    let config = CommandScope {
+        application_id: parse_application_id(&require_env("DISCORD_APPLICATION_ID")?)?,
+        guild_id: env_value("DISCORD_GUILD_ID")
+            .as_deref()
+            .map(parse_guild_id)
+            .transpose()?,
+    };
+    register_commands(&require_env("DISCORD_BOT_TOKEN")?, &config, &[Command::Wrapped]).await?;
+    println!(
+        "Registered /wrapped ({})",
+        if config.guild_id.is_some() { "guild" } else { "global" }
+    );
+    Ok(())
 }
 
 fn parse_application_id(value: &str) -> Result<Id<ApplicationMarker>> {
@@ -710,14 +936,14 @@ mod tests {
             guild_id: Some(Id::new(456)),
         };
         for command in [Command::League, Command::Valorant, Command::Keys] {
-            let (url, payload) = command_registration(&config, command);
+            let (url, payload) = command_registration(&config.scope(), command);
             assert!(url.ends_with("/applications/123/guilds/456/commands"));
             assert_eq!(payload["name"], command.name());
             assert!(payload.get("contexts").is_none());
         }
 
         config.guild_id = None;
-        let (url, payload) = command_registration(&config, Command::Valorant);
+        let (url, payload) = command_registration(&config.scope(), Command::Valorant);
         assert!(url.ends_with("/applications/123/commands"));
         assert_eq!(payload["contexts"], json!([0]));
     }
@@ -747,6 +973,8 @@ mod tests {
             league: None,
             valorant: None,
             keys: None,
+            krillion: None,
+            wrapped: None,
             guild_id: Some(Id::new(456)),
             discord_client: Arc::new(DiscordClient::new("local-fixture-unused".into())),
             application_id: Id::new(123),
@@ -787,6 +1015,88 @@ mod tests {
                 .contains("configured server")
         );
     }
+    async fn signed_call(state: Arc<InteractionState>, body: &'static [u8]) -> serde_json::Value {
+        let signing_key = SigningKey::from_bytes(&[7; 32]);
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let mut signed = timestamp.as_bytes().to_vec();
+        signed.extend_from_slice(body);
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Signature-Timestamp", timestamp.parse().unwrap());
+        headers.insert(
+            "X-Signature-Ed25519",
+            hex::encode(signing_key.sign(&signed).to_bytes())
+                .parse()
+                .unwrap(),
+        );
+        let response = handle_interaction(State(state), headers, Bytes::from_static(body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn wrapped_replies_privately_with_a_signed_link() {
+        crate::install_rustls_crypto_provider();
+        let path = std::env::temp_dir().join(format!(
+            "wrapped-route-{}.db",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let database = crate::database::BotDatabase::new_local(&path).await.unwrap();
+        let service = WrappedService::new(
+            database,
+            chrono_tz::America::Toronto,
+            HashMap::new(),
+            Some("bot-token".into()),
+            Some("https://bot.test".into()),
+        )
+        .unwrap();
+        let state = |wrapped: Option<Arc<WrappedService>>| {
+            Arc::new(InteractionState {
+                league: None,
+                valorant: None,
+                keys: None,
+                krillion: None,
+                wrapped,
+                guild_id: Some(Id::new(456)),
+                discord_client: Arc::new(DiscordClient::new("local-fixture-unused".into())),
+                application_id: Id::new(123),
+                public_key: SigningKey::from_bytes(&[7; 32]).verifying_key(),
+                cooldowns: Mutex::new(HashMap::new()),
+            })
+        };
+        let service = Arc::new(service);
+        let reply = signed_call(
+            state(Some(Arc::clone(&service))),
+            br#"{"type":2,"token":"t","data":{"name":"wrapped","options":[{"name":"year","type":4,"value":2025}]},"guild_id":"456","member":{"user":{"id":"789"}}}"#,
+        )
+        .await;
+        assert_eq!(reply["type"], MESSAGE_RESPONSE);
+        assert_eq!(reply["data"]["flags"], EPHEMERAL_FLAG);
+        let url = reply["data"]["components"][0]["components"][0]["url"].as_str().unwrap();
+        let token = url.strip_prefix("https://bot.test/wrapped#").unwrap();
+        let claims = service.verify(token, chrono::Utc::now().timestamp()).unwrap();
+        assert_eq!((claims.guild.as_str(), claims.user.as_str(), claims.year), ("456", "789", 2025));
+        let wrong_guild = signed_call(
+            state(Some(service)),
+            br#"{"type":2,"token":"t","data":{"name":"wrapped"},"guild_id":"999","member":{"user":{"id":"789"}}}"#,
+        )
+        .await;
+        assert!(wrong_guild["data"]["content"].as_str().unwrap().contains("configured server"));
+        let disabled = signed_call(
+            state(None),
+            br#"{"type":2,"token":"t","data":{"name":"wrapped"},"guild_id":"456","member":{"user":{"id":"789"}}}"#,
+        )
+        .await;
+        assert!(disabled["data"]["content"].as_str().unwrap().contains("disabled"));
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn automatic_registration_can_be_explicitly_disabled() {
         assert!(register_on_startup(None).unwrap());
@@ -795,5 +1105,33 @@ mod tests {
         }
         assert!(register_on_startup(Some("true")).unwrap());
         assert!(register_on_startup(Some("typo")).is_err());
+    }
+    #[tokio::test]
+    async fn keys_deadline_and_errors_are_distinct_without_secret_body() {
+        let success = keys_with_deadline(async { Ok("validated".into()) }, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(success, "validated");
+        let timeout = keys_with_deadline(
+            std::future::pending::<Result<String>>(),
+            Duration::from_millis(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(keys_error_detail(&timeout).contains("total deadline"));
+        let error = keys_with_deadline(
+            async {
+                Err(Error::Config(
+                    "Keystone SQL: HTTP read returned status 401".into(),
+                ))
+            },
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(keys_error_detail(&error).contains("status 401"));
+        assert!(
+            !keys_error_detail(&Error::Config("server echoed SECRET".into())).contains("SECRET")
+        );
     }
 }
